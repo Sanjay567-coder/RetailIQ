@@ -1,0 +1,38 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# Generated Hadoop output
+results.txt
+
+# Runtime datasets
+retail_sales.csv
+retail_test_dataset.csv
+
+# Generated reports
+reports/
+
+# Dependencies
+node_modules/
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+!website/data/retail_sales.csv
+
+# Backup files
+*_backup.*
+
+# Unused generated website images
+website/images/
