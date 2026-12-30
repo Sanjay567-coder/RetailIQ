@@ -1,4 +1,4 @@
-﻿// ==========================================
+// ==========================================
 // RETAILIQ - DYNAMIC ANALYTICS ENGINE
 // ==========================================
 
@@ -8,6 +8,8 @@ let charts = {};
 // Latest analytics results for dynamic report generation
 let latestAnomalies = [];
 let latestRecommendations = [];
+let latestBackendData = null;
+let backendMode = "unknown"; // "vercel" | "local" | "browser"
 
 const REQUIRED_COLUMNS = [
     "transaction_id",
@@ -59,27 +61,54 @@ dropZone.addEventListener("drop", function (event) {
 // PROCESS CSV
 // ==========================================
 
-function processFile(file) {
+function formatLocalDate(date) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+}
+
+function updateReportDatasetInfo(filename, validCount, invalidCount = 0, engineLabel = "") {
+    const el = document.getElementById("report-dataset-info");
+    if (!el) return;
+    el.innerHTML = `
+        <div class="info" style="margin:15px 0;">
+            <strong>Active Dataset:</strong> ${escapeHTML(filename)}<br>
+            <strong>Valid Transactions:</strong> ${Number(validCount).toLocaleString()}<br>
+            <strong>Invalid Rows Skipped:</strong> ${Number(invalidCount).toLocaleString()}
+            ${engineLabel ? `<br><strong>Engine:</strong> ${escapeHTML(engineLabel)}` : ""}
+        </div>
+    `;
+}
+
+function processFile(file, isDefaultLoad = false) {
 
     const status = document.getElementById("upload-status");
 
     if (!file.name.toLowerCase().endsWith(".csv")) {
-        status.innerHTML = "âŒ Please upload a CSV file.";
+        status.innerHTML = "❌ Please upload a CSV file.";
         return;
     }
 
-    status.innerHTML = "â³ Validating and processing dataset...";
+    status.innerHTML = isDefaultLoad
+        ? "⏳ Loading and analysing default dataset..."
+        : "⏳ Validating and processing dataset...";
 
     Papa.parse(file, {
 
         header: true,
         skipEmptyLines: true,
 
-        complete: function (results) {
+        complete: async function (results) {
 
             try {
 
-                const headers = results.meta.fields.map(
+                const rawFields = (results.meta && results.meta.fields) ? results.meta.fields : [];
+                if (rawFields.length === 0) {
+                    throw new Error("The uploaded CSV file is empty or missing headers.");
+                }
+
+                const headers = rawFields.map(
                     column => column.trim().replace(/^\uFEFF/, "")
                 );
 
@@ -110,6 +139,7 @@ function processFile(file) {
                         row.category &&
                         Number.isFinite(quantity) &&
                         quantity > 0 &&
+                        Number.isInteger(quantity) &&
                         Number.isFinite(price) &&
                         price >= 0 &&
                         !isNaN(timestamp.getTime());
@@ -117,11 +147,11 @@ function processFile(file) {
                     if (valid) {
 
                         validRecords.push({
-                            transaction_id: row.transaction_id.trim(),
-                            store_id: row.store_id.trim(),
-                            product_id: row.product_id.trim(),
-                            product_name: row.product_name.trim(),
-                            category: row.category.trim(),
+                            transaction_id: String(row.transaction_id).trim(),
+                            store_id: String(row.store_id).trim(),
+                            product_id: String(row.product_id).trim(),
+                            product_name: String(row.product_name).trim(),
+                            category: String(row.category).trim(),
                             quantity: quantity,
                             unit_price: price,
                             timestamp: timestamp,
@@ -139,11 +169,12 @@ function processFile(file) {
                 }
 
                 transactions = validRecords;
+                latestBackendData = null;
 
                 updateDashboard();
 
                 status.innerHTML =
-                    "âœ… Dataset processed successfully!";
+                    "✅ Dataset processed successfully!";
 
                 document.getElementById("dataset-details").innerHTML = `
                     <div class="info">
@@ -155,19 +186,27 @@ function processFile(file) {
                 `;
 
                 showPreview();
-uploadAndRunHadoop(file);
+                updateReportDatasetInfo(file.name, transactions.length, invalidRecords);
+
+                if (backendMode === "vercel") {
+                    if (!isDefaultLoad) {
+                        await processWithVercelBackend(file);
+                    }
+                } else if (backendMode === "local") {
+                    await uploadAndRunHadoop(file);
+                }
 
             } catch (error) {
 
                 status.innerHTML =
-                    "âŒ " + escapeHTML(error.message);
+                    "❌ " + escapeHTML(error.message);
 
             }
 
         },
 
         error: function () {
-            status.innerHTML = "âŒ Unable to read the CSV file.";
+            status.innerHTML = "❌ Unable to read the CSV file.";
         }
 
     });
@@ -182,6 +221,95 @@ uploadAndRunHadoop(file);
 // ==========================================
 // HADOOP BACKEND INTEGRATION
 // ==========================================
+
+async function detectBackendMode() {
+    try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (res.ok) {
+            const info = await res.json();
+            if (info && info.engine === "python-mapreduce") {
+                return "vercel";
+            }
+        }
+    } catch (_) {
+        // Not running Vercel FastAPI backend
+    }
+
+    try {
+        const res = await fetch("/api/job-status", { cache: "no-store" });
+        if (res.ok) {
+            return "local";
+        }
+    } catch (_) {
+        // No backend reachable
+    }
+
+    return "browser";
+}
+
+async function processWithVercelBackend(file) {
+
+    const status = document.getElementById("upload-status");
+
+    try {
+
+        status.innerHTML =
+            "⚙️ Processing dataset with Python MapReduce backend...";
+
+        const formData = new FormData();
+        formData.append("file", file);
+
+        const response = await fetch("/api/process", {
+            method: "POST",
+            body: formData
+        });
+
+        const result = await response.json().catch(() => ({}));
+
+        if (!response.ok || !result.ok) {
+            throw new Error(
+                result.message || `Backend processing failed (HTTP ${response.status}).`
+            );
+        }
+
+        latestBackendData = result;
+        updateDashboardFromBackend(result);
+
+        const summary = result.summary || {};
+        const invalidRows = Number(summary.invalidRows || 0);
+        const warnings = (result.validation && result.validation.warnings) || [];
+
+        const warningHtml = warnings.length > 0
+            ? `<br><small class="muted">Skipped ${invalidRows.toLocaleString()} invalid row(s). First issue: ${escapeHTML(warnings[0])}</small>`
+            : "";
+
+        status.innerHTML = `
+            ✅ <strong>Python MapReduce completed successfully!</strong><br>
+            Dataset: ${escapeHTML(result.filename || file.name)}<br>
+            Transactions processed: ${Number(summary.totalTransactions || 0).toLocaleString()}<br>
+            Total revenue: ${currency(summary.totalRevenue || 0)}${warningHtml}
+        `;
+
+        updateReportDatasetInfo(
+            result.filename || file.name,
+            summary.validRows || transactions.length,
+            invalidRows,
+            result.engineLabel || "Python MapReduce Engine"
+        );
+
+    } catch (error) {
+
+        status.innerHTML = `
+            ⚠️ <strong>Backend processing error:</strong><br>
+            ${escapeHTML(error.message)}<br>
+            Browser-side dashboard analysis is still available.
+        `;
+
+        console.error("Vercel backend error:", error);
+
+    }
+
+}
 
 async function uploadAndRunHadoop(file) {
 
@@ -216,7 +344,7 @@ async function uploadAndRunHadoop(file) {
         }
 
         status.innerHTML =
-            "âœ… Dataset uploaded. Starting Hadoop MapReduce...";
+            "✅ Dataset uploaded. Starting Hadoop MapReduce...";
 
         // Start Hadoop job
         const jobResponse = await fetch("/api/run-job", {
@@ -232,7 +360,7 @@ async function uploadAndRunHadoop(file) {
         }
 
         status.innerHTML =
-            "âš™ï¸ Hadoop MapReduce is processing your dataset...";
+            "⚙️ Hadoop MapReduce is processing your dataset...";
 
         // Monitor job status
         let completed = false;
@@ -260,7 +388,7 @@ async function uploadAndRunHadoop(file) {
 updateDashboardFromHadoop(hadoopData);
 
 status.innerHTML = `
-    âœ… <strong>Hadoop MapReduce completed successfully!</strong><br>
+    ✅ <strong>Hadoop MapReduce completed successfully!</strong><br>
     Dataset: ${escapeHTML(file.name)}<br>
     Transactions processed: ${Number(
         summary.totalTransactions
@@ -277,7 +405,7 @@ status.innerHTML = `
             } else {
 
                 status.innerHTML =
-                    "âš™ï¸ Hadoop MapReduce is running... Please wait.";
+                    "⚙️ Hadoop MapReduce is running... Please wait.";
 
             }
 
@@ -286,7 +414,7 @@ status.innerHTML = `
     } catch (error) {
 
         status.innerHTML = `
-            âš ï¸ <strong>Hadoop processing error:</strong><br>
+            ⚠️ <strong>Hadoop processing error:</strong><br>
             ${escapeHTML(error.message)}<br>
             Browser-side dashboard analysis is still available.
         `;
@@ -311,7 +439,7 @@ function escapeHTML(value) {
 
 function currency(value) {
 
-    return "â‚¹" + Number(value).toLocaleString("en-IN", {
+    return "₹" + Number(value).toLocaleString("en-IN", {
         maximumFractionDigits: 2
     });
 
@@ -665,7 +793,7 @@ function generateInsights(data, daily, stores, categories) {
     );
 
     insights.push(
-        `ðŸ“Š ${escapeHTML(bestCategory[0])} is the highest-revenue category, contributing ${((bestCategory[1] / totalRevenue) * 100).toFixed(2)}% of total revenue.`
+        `📊 ${escapeHTML(bestCategory[0])} is the highest-revenue category, contributing ${((bestCategory[1] / totalRevenue) * 100).toFixed(2)}% of total revenue.`
     );
 
     if (dailyEntries.length > 1) {
@@ -680,7 +808,7 @@ function generateInsights(data, daily, stores, categories) {
             if (change <= -10) {
 
                 insights.push(
-                    `âš ï¸ Sales alert: Revenue declined by ${Math.abs(change).toFixed(2)}% on ${dailyEntries[i][0]} compared with the previous available day.`
+                    `⚠️ Sales alert: Revenue declined by ${Math.abs(change).toFixed(2)}% on ${dailyEntries[i][0]} compared with the previous available day.`
                 );
 
             }
@@ -691,7 +819,7 @@ function generateInsights(data, daily, stores, categories) {
 
     if (insights.length === 2) {
         insights.push(
-            "âœ… No daily revenue decline of 10% or more was detected."
+            "✅ No daily revenue decline of 10% or more was detected."
         );
     }
 
@@ -750,7 +878,7 @@ document.getElementById("apply-filters").addEventListener(
 
         const filtered = transactions.filter(row => {
 
-            const date = row.timestamp.toISOString().slice(0, 10);
+            const date = formatLocalDate(row.timestamp);
 
             return (!start || date >= start) &&
                    (!end || date <= end);
@@ -839,9 +967,100 @@ window.addEventListener("DOMContentLoaded", async function () {
 
     const status = document.getElementById("upload-status");
 
-    status.innerHTML = "â³ Loading original retail dataset...";
+    status.innerHTML = "⏳ Loading original retail dataset...";
+
+    backendMode = await detectBackendMode();
 
     try {
+
+        if (backendMode === "vercel") {
+
+            // Load pre-bundled default dataset analytics directly from FastAPI
+            // without re-uploading the 6.5 MB CSV over Vercel request payload limits.
+            const apiResponse = await fetch("/api/data", { cache: "no-store" });
+            if (apiResponse.ok) {
+                const backendData = await apiResponse.json();
+                if (backendData && backendData.ok) {
+                    latestBackendData = backendData;
+                    updateDashboardFromBackend(backendData);
+                    const s = backendData.summary || {};
+                    updateReportDatasetInfo(
+                        backendData.filename || "retail_sales.csv",
+                        s.validRows || s.totalTransactions || 0,
+                        s.invalidRows || 0,
+                        backendData.engineLabel || "Python MapReduce Engine"
+                    );
+                    status.innerHTML = `
+                        ✅ <strong>Default dataset loaded via Python MapReduce!</strong><br>
+                        Transactions analysed: ${Number(s.totalTransactions || 0).toLocaleString()}<br>
+                        Total revenue: ${currency(s.totalRevenue || 0)}
+                    `;
+                }
+            }
+
+            // Also load CSV in browser for preview, date filter, simulator & benchmarking.
+            const response = await fetch("data/retail_sales.csv");
+            if (response.ok) {
+                const blob = await response.blob();
+                const defaultFile = new File(
+                    [blob],
+                    "retail_sales.csv",
+                    { type: "text/csv" }
+                );
+                Papa.parse(defaultFile, {
+                    header: true,
+                    skipEmptyLines: true,
+                    complete: function (results) {
+                        const loaded = [];
+                        let invalid = 0;
+                        (results.data || []).forEach(row => {
+                            const quantity = Number(row.quantity);
+                            const price = Number(row.unit_price);
+                            const timestamp = new Date(row.timestamp);
+                            if (
+                                row.transaction_id && row.store_id && row.product_id &&
+                                row.product_name && row.category &&
+                                Number.isFinite(quantity) && quantity > 0 && Number.isInteger(quantity) &&
+                                Number.isFinite(price) && price >= 0 && !isNaN(timestamp.getTime())
+                            ) {
+                                loaded.push({
+                                    transaction_id: String(row.transaction_id).trim(),
+                                    store_id: String(row.store_id).trim(),
+                                    product_id: String(row.product_id).trim(),
+                                    product_name: String(row.product_name).trim(),
+                                    category: String(row.category).trim(),
+                                    quantity: quantity,
+                                    unit_price: price,
+                                    timestamp: timestamp,
+                                    revenue: quantity * price
+                                });
+                            } else {
+                                invalid++;
+                            }
+                        });
+                        if (loaded.length > 0) {
+                            transactions = loaded;
+                            showPreview();
+                            populateStoreSelectors();
+                            const categoryMap = {};
+                            loaded.forEach(r => {
+                                categoryMap[r.category] = (categoryMap[r.category] || 0) + r.revenue;
+                            });
+                            updateCategoryOptions(categoryMap);
+                            document.getElementById("dataset-details").innerHTML = `
+                                <div class="info">
+                                    <strong>File:</strong> retail_sales.csv<br>
+                                    <strong>Valid records:</strong> ${transactions.length.toLocaleString()}<br>
+                                    <strong>Invalid records:</strong> ${invalid.toLocaleString()}<br>
+                                    <strong>File size:</strong> ${(defaultFile.size / 1024).toFixed(2)} KB
+                                </div>
+                            `;
+                        }
+                    }
+                });
+            }
+            return;
+        }
 
         const response = await fetch("data/retail_sales.csv");
 
@@ -857,12 +1076,12 @@ window.addEventListener("DOMContentLoaded", async function () {
             { type: "text/csv" }
         );
 
-        processFile(defaultFile);
+        processFile(defaultFile, true);
 
     } catch (error) {
 
         status.innerHTML =
-            "âš ï¸ Default dataset could not be loaded. Please upload a CSV manually.";
+            "⚠️ Default dataset could not be loaded. Please upload a CSV manually.";
 
         console.error(error);
 
@@ -1319,8 +1538,8 @@ function displayAnomalies(anomalies) {
                                 }">
 
                                     ${item.direction === "HIGH"
-                                        ? "â–² HIGH"
-                                        : "â–¼ LOW"
+                                        ? "▲ HIGH"
+                                        : "▼ LOW"
                                     }
 
                                 </strong>
@@ -1330,7 +1549,7 @@ function displayAnomalies(anomalies) {
                             <td>
 
                                 ${item.lowerLimit.toFixed(2)}
-                                â€“
+                                –
                                 ${item.upperLimit.toFixed(2)}
 
                             </td>
@@ -1609,7 +1828,39 @@ function downloadCSV(filename, headers, rows) {
 // GENERATE REPORT DATA
 // ==========================================
 
-function generateReport(type) {
+async function generateReport(type) {
+
+    if (backendMode === "vercel" && latestBackendData) {
+        try {
+            const response = await fetch(`/api/report/${encodeURIComponent(type)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(latestBackendData)
+            });
+
+            if (response.ok) {
+                const blob = await response.blob();
+                const disposition = response.headers.get("Content-Disposition") || "";
+                const match = disposition.match(/filename="?([^"]+)"?/i);
+                const filename = match ? match[1] : `${type}_report.csv`;
+
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                URL.revokeObjectURL(url);
+
+                document.getElementById("report-download-status").innerHTML =
+                    `<p style="color:green;">Successfully generated ${escapeHTML(filename)}</p>`;
+                return;
+            }
+        } catch (err) {
+            console.warn("Backend report download failed, falling back to browser CSV:", err);
+        }
+    }
 
     if (!transactions || transactions.length === 0) {
         alert("Please load a retail dataset first.");
@@ -1963,4 +2214,131 @@ function updateDashboardFromHadoop(hadoopData) {
 
     console.log("Dashboard updated using Hadoop MapReduce results.");
 
+}
+
+// ==========================================
+// VERCEL PYTHON MAPREDUCE DASHBOARD UPDATER
+// ==========================================
+
+function updateDashboardFromBackend(data) {
+
+    if (!data || !data.summary) {
+        console.error("Invalid backend dashboard data.");
+        return;
+    }
+
+    const summary = data.summary;
+    const totalRevenue = Number(summary.totalRevenue) || 0;
+    const totalTransactions = Number(summary.totalTransactions) || 0;
+    const averageOrder = Number(summary.averageOrderValue) || (totalTransactions > 0 ? totalRevenue / totalTransactions : 0);
+
+    // 1. Update KPI cards
+    document.getElementById("total-revenue").textContent = currency(totalRevenue);
+    document.getElementById("total-transactions").textContent = totalTransactions.toLocaleString();
+    document.getElementById("average-order").textContent = currency(averageOrder);
+
+    const sortedProducts = [...(data.products || [])].sort((a, b) => Number(b.value) - Number(a.value));
+    const topProduct = sortedProducts[0];
+    if (topProduct) {
+        document.getElementById("top-product").textContent = topProduct.name;
+        document.getElementById("top-product-detail").textContent =
+            Number(topProduct.value).toLocaleString() + " units sold";
+    }
+
+    // 2. Update all 5 charts
+    const daily = [...(data.daily || [])].sort((a, b) => a.name.localeCompare(b.name));
+    renderChart("dailyChart", daily.map(i => i.name), daily.map(i => Number(i.value)), "line", "Daily Revenue");
+    renderChart("salesTrendChart", daily.map(i => i.name), daily.map(i => Number(i.value)), "line", "Revenue Trend");
+
+    const categories = data.categories || [];
+    renderChart("categoryChart", categories.map(i => i.name), categories.map(i => Number(i.value)), "doughnut", "Category Revenue");
+
+    const hourly = [...(data.hourly || [])].sort((a, b) => Number(a.name) - Number(b.name));
+    renderChart("hourlyChart", hourly.map(i => i.name + ":00"), hourly.map(i => Number(i.value)), "bar", "Hourly Revenue");
+
+    const topProducts = sortedProducts.slice(0, 10);
+    renderChart("productChart", topProducts.map(i => i.name), topProducts.map(i => Number(i.value)), "bar", "Product Units Sold");
+
+    // 3. Update Store Performance Rankings table
+    const storeTbody = document.querySelector("#store-table tbody");
+    if (storeTbody && Array.isArray(data.stores)) {
+        const sortedStores = [...data.stores].sort((a, b) => Number(b.value) - Number(a.value));
+        storeTbody.innerHTML = sortedStores.map(store => `
+            <tr>
+                <td>${escapeHTML(store.name)}</td>
+                <td>${currency(store.value)}</td>
+                <td>${Number(store.transactions || 0).toLocaleString()}</td>
+            </tr>
+        `).join("");
+    }
+
+    // 4. Update Category Simulator options
+    const categoryMap = {};
+    categories.forEach(item => { categoryMap[item.name] = Number(item.value); });
+    updateCategoryOptions(categoryMap);
+
+    // 5. Update Smart Insights
+    const insightsContainer = document.getElementById("insights-container");
+    if (insightsContainer && Array.isArray(data.insights)) {
+        insightsContainer.innerHTML = data.insights.map(text => `
+            <div class="insight-card">${escapeHTML(text)}</div>
+        `).join("");
+    }
+
+    // 6. Update Statistical Anomaly Detection
+    if (Array.isArray(data.anomalies)) {
+        latestAnomalies = data.anomalies;
+        displayAnomalies(data.anomalies);
+    }
+
+    // 7. Update Business Recommendations
+    if (Array.isArray(data.recommendations)) {
+        latestRecommendations = data.recommendations;
+        const recSummary = document.getElementById("recommendation-summary");
+        const recContainer = document.getElementById("recommendations-container");
+        const highCount = data.recommendations.filter(item => item.priority === "HIGH").length;
+        const mediumCount = data.recommendations.filter(item => item.priority === "MEDIUM").length;
+
+        if (recSummary) {
+            recSummary.innerHTML = `
+                <div class="metrics">
+                    <div class="card">
+                        <h3>Total Recommendations</h3>
+                        <h2>${data.recommendations.length}</h2>
+                    </div>
+                    <div class="card">
+                        <h3>High Priority</h3>
+                        <h2>${highCount}</h2>
+                    </div>
+                    <div class="card">
+                        <h3>Medium Priority</h3>
+                        <h2>${mediumCount}</h2>
+                    </div>
+                </div>
+            `;
+        }
+
+        if (recContainer) {
+            if (data.recommendations.length === 0) {
+                recContainer.innerHTML = `
+                    <div class="insight-card">
+                        No major business recommendations identified from the current dataset.
+                    </div>
+                `;
+            } else {
+                recContainer.innerHTML = data.recommendations.map(item => `
+                    <div class="insight-card" style="margin-top:15px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                            <h4>${escapeHTML(item.title)}</h4>
+                            <span style="font-weight:bold;">${escapeHTML(item.priority)} PRIORITY</span>
+                        </div>
+                        <p>${escapeHTML(item.detail)}</p>
+                        <p><strong>Recommended Action:</strong> ${escapeHTML(item.action)}</p>
+                    </div>
+                `).join("");
+            }
+        }
+    }
+
+    console.log("Dashboard updated using Python MapReduce backend.");
 }
